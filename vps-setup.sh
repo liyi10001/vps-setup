@@ -4,7 +4,8 @@
 #  用途：新买的 VPS 登录后，一键搭好全套节点（全新生成密钥）
 #    · Reality 443（VLESS + Vision，自有域名，回落本机 Nginx 伪装站）
 #    · Hysteria2（锁定版本，salamander 混淆，校验哈希）
-#    · BBR + fq、时间同步、防火墙、SSH 仅密钥登录
+#    · BBR + fq、时间同步、防火墙、SSH 仅密钥登录（关闭 X11 转发）
+#    · fail2ban 自动封禁 SSH 暴力破解 IP
 #    · certbot 证书 + 自动续期（续期时临时开 80 端口）
 #  不装任何面板，不向第三方服务器发送任何信息。
 #  软件来源：系统官方软件源（nginx / certbot / chrony），
@@ -107,6 +108,16 @@ ask_if_empty() {
   fi
 }
 
+# 邮箱只能是英文字符；输入法切换等混进的乱码会让证书申请失败，这里提前拦下并重问
+valid_email() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
+ask_email() {
+  ask_if_empty EMAIL "证书通知邮箱"
+  while [[ -n $EMAIL ]] && ! valid_email "$EMAIL"; do
+    warn "邮箱格式不对（可能混进了中文或看不见的字符），请切到英文输入法重新输入"
+    read -rp "证书通知邮箱: " EMAIL
+  done
+}
+
 check_dns() {
   local myip dnsip
   myip=$(server_ip)
@@ -124,7 +135,9 @@ ask_pubkey() {
   [[ -s $AUTH_KEYS || -n $SSH_PUBKEYS ]] && return 0
   echo
   info "服务器上还没有你的 SSH 公钥。"
-  echo "    在 Mac 终端运行：cat ~/.ssh/id_ed25519.pub （或 id_rsa.pub），把整行复制过来"
+  echo "    Mac 终端运行：cat ~/.ssh/id_ed25519.pub （或 id_rsa.pub），把整行复制过来"
+  echo "    Windows PowerShell 运行：Get-Content \$env:USERPROFILE\\.ssh\\id_ed25519.pub"
+  echo "    （还没有密钥就先运行：ssh-keygen -t ed25519）"
   local k
   read -rp "粘贴公钥（直接回车跳过，将保留密码登录）: " k
   if [[ $k == ssh-* || $k == ecdsa-* ]]; then
@@ -138,7 +151,7 @@ wizard() {
   echo
   echo "—— 开始前先确认几项 ——"
   ask_if_empty DOMAIN "节点域名（例如 us2.example.com）"
-  ask_if_empty EMAIL  "证书通知邮箱"
+  ask_email
   [[ -n $DOMAIN && -n $EMAIL ]] || { die "域名和邮箱不能为空"; return 1; }
   check_dns || return 1
   ask_pubkey
@@ -214,6 +227,7 @@ EOF
   ok "防火墙已开启"
 
   step_ssh
+  step_fail2ban
 }
 
 step_ssh() {
@@ -245,6 +259,7 @@ PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
+X11Forwarding no
 EOF
   if sshd -t 2>/dev/null; then
     systemctl restart sshd 2>/dev/null || systemctl restart ssh
@@ -253,6 +268,42 @@ EOF
   else
     rm -f /etc/ssh/sshd_config.d/00-vpskit.conf
     warn "SSH 配置检查没通过，已撤回，密码登录保持不变"
+  fi
+}
+
+# fail2ban：10 分钟内失败 5 次封 1 小时，屡犯递增，最长 1 周。装不上只警告，不影响后续步骤
+step_fail2ban() {
+  info "安装 fail2ban（自动封禁 SSH 暴力破解）……"
+  if [[ $FAMILY == rhel ]]; then
+    { pkg_install epel-release && pkg_install fail2ban-server fail2ban-firewalld fail2ban-systemd; } \
+      || { warn "fail2ban 安装失败，跳过（密钥登录本身已经足够安全）"; return 0; }
+  else
+    pkg_install fail2ban python3-systemd \
+      || { warn "fail2ban 安装失败，跳过（密钥登录本身已经足够安全）"; return 0; }
+  fi
+  local banaction=""
+  [[ $FAMILY == debian ]] && banaction="banaction = ufw"   # RHEL 由 fail2ban-firewalld 自带的配置接到 firewalld
+  cat > /etc/fail2ban/jail.local <<EOF
+[DEFAULT]
+backend = systemd
+${banaction}
+bantime = 1h
+bantime.increment = true
+bantime.maxtime = 1w
+findtime = 10m
+maxretry = 5
+
+[sshd]
+enabled = true
+port = ssh
+EOF
+  systemctl enable fail2ban >/dev/null 2>&1
+  systemctl restart fail2ban
+  sleep 2
+  if systemctl is-active --quiet fail2ban && fail2ban-client status sshd >/dev/null 2>&1; then
+    ok "fail2ban 已开启（密钥登录不算失败，不会封到自己）"
+  else
+    warn "fail2ban 没能正常启动，可稍后查看：journalctl -u fail2ban -n 30"
   fi
 }
 
@@ -298,7 +349,7 @@ EOF
 
 step_cert() {
   ask_if_empty DOMAIN "节点域名（例如 us2.example.com）"
-  ask_if_empty EMAIL  "证书通知邮箱"
+  ask_email
   [[ -n $DOMAIN && -n $EMAIL ]] || { die "域名和邮箱不能为空"; return 1; }
   save_conf
   check_dns || return 1
@@ -561,7 +612,7 @@ show_status() {
   echo
   echo "—— 服务 ——"
   local s
-  for s in xray nginx hysteria-server; do
+  for s in xray nginx hysteria-server fail2ban; do
     printf '  %-16s %s\n' "$s" "$(systemctl is-active $s 2>/dev/null)"
   done
   echo "—— 证书 ——"
@@ -592,7 +643,7 @@ menu() {
  参数文件：$CONF_FILE
 ==================================================
 
- 1. 系统基础设置（更新、BBR、时间同步、防火墙、SSH 仅密钥）
+ 1. 系统基础设置（更新、BBR、时间同步、防火墙、SSH 仅密钥、fail2ban）
  2. 申请证书（certbot，自动续期）
  3. 安装 Reality 443 + Nginx 伪装站
  4. 安装 Hysteria2（锁定版本、校验哈希）
